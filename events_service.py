@@ -1,6 +1,8 @@
 import math
 import random
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
@@ -128,7 +130,8 @@ def format_event_card(
     else:
         lines.append(f"👥 Пока никто не вписался (нужно минимум {config.EVENT_MIN_PARTICIPANTS} чел.).")
 
-    lines.append(f"\n⏳ До итогов: <b>{format_cd(left)}</b>")
+    close_msk = datetime.fromtimestamp(ev["closes_at"], tz=ZoneInfo("Europe/Moscow")).strftime("%H:%M МСК")
+    lines.append(f"\n⏳ Итоги в <b>{close_msk}</b> (осталось ~{format_cd(left)})")
     return "\n".join(lines)
 
 

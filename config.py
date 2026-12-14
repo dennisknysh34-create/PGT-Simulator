@@ -3,12 +3,22 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "")
-GIGACHAT_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
-GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat-Max")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "").strip()
+GIGACHAT_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip()
+GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat-Max").strip()
 GIGACHAT_VERIFY_SSL = os.getenv("GIGACHAT_VERIFY_SSL", "False").lower() == "true"
-DB_PATH = os.getenv("DB_PATH", "pgt_bot.db")
+
+# PostgreSQL (Supabase Session/Transaction pooler URI). Если пусто — локальный SQLite
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+DB_PATH = os.getenv("DB_PATH", "pgt_bot.db").strip()
+
+# Telegram user_id администратора (для команды /restore)
+_admin_raw = os.getenv("ADMIN_ID", "").strip()
+ADMIN_ID = int(_admin_raw) if _admin_raw.isdigit() else 0
+
 CHAT_ACTIVE_SIZE = int(os.getenv("CHAT_ACTIVE_SIZE", "7"))
 
 # ==============================================================================
@@ -124,7 +134,7 @@ COMPANIONS = {
         "mental_daily": 8,
         "vibe_bonus": 18,
         "unique": True,
-        "steal_deposit": 0,  # Только в глобальном ивенте
+        "steal_deposit": 0,
         "drama_chance": 0.20,
         "drama_penalty": {"mental": 15, "status": 80, "cash": 0},
         "llm_desc": "редчайшая порядочная и ухоженная девушка — главный уникальный трофей всего ПГТ",
@@ -186,26 +196,22 @@ CARS = {
 # ПРЕДМЕТЫ ОТ ГМ (РАСХОДНИКИ + ПОСТОЯННЫЕ ПАССИВКИ: КОММОНКИ И АНКОММОНКИ)
 # ==============================================================================
 GM_ITEM_EFFECTS = {
-    # Одноразовые расходники (45% дропа)
     "power_once":    {"label": "+8 к Мощи (1 бой/ивент)",     "rarity": "consumable", "consumable": True,  "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "mental_once":   {"label": "+15 Менталки (разово)",       "rarity": "consumable", "consumable": True,  "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "cash_once":     {"label": "+25% кэша (1 темка)",         "rarity": "consumable", "consumable": True,  "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "shield_once":   {"label": "Щит от потери Статуса (1 раз)","rarity": "consumable","consumable": True,  "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "upkeep_half":   {"label": "-50% содержание (1 сутки)",   "rarity": "consumable", "consumable": True,  "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
 
-    # Обычные постоянные пассивки — коммонки (35% дропа, бессрочные)
     "perm_vibe_c":   {"label": "Пассив: +3 к Вайбу",          "rarity": "common",     "consumable": False, "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "perm_status_c": {"label": "Пассив: +6 Статуса/день",     "rarity": "common",     "consumable": False, "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "perm_cash_c":   {"label": "Пассив: +6% кэша с темок",    "rarity": "common",     "consumable": False, "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
     "perm_upkeep_c": {"label": "Пассив: -50 ₽/день к расходам","rarity": "common",    "consumable": False, "duration_h": 0,  "avito": 150, "p2p": [150, 300, 500]},
 
-    # Необычные постоянные пассивки — анкоммонки (20% дропа, бессрочные)
     "perm_vibe_u":   {"label": "Пассив: +6 к Вайбу",          "rarity": "uncommon",   "consumable": False, "duration_h": 0,  "avito": 300, "p2p": [300, 600, 1000]},
     "perm_status_u": {"label": "Пассив: +12 Статуса/день",    "rarity": "uncommon",   "consumable": False, "duration_h": 0,  "avito": 300, "p2p": [300, 600, 1000]},
     "perm_cash_u":   {"label": "Пассив: +12% кэша с темок",   "rarity": "uncommon",   "consumable": False, "duration_h": 0,  "avito": 300, "p2p": [300, 600, 1000]},
     "perm_mental_u": {"label": "Пассив: +3 Менталки/день",    "rarity": "uncommon",   "consumable": False, "duration_h": 0,  "avito": 300, "p2p": [300, 600, 1000]},
 
-    # Совместимость со старыми предметами из БД V1
     "vibe_temp":     {"label": "+8 к Вайбу (временно)",       "rarity": "common",     "consumable": False, "duration_h": 48, "avito": 150, "p2p": [150, 300, 500]},
 }
 
@@ -229,7 +235,7 @@ MEME_GLOSSARY = (
 )
 
 # ==============================================================================
-# РЕЗЕРВНЫЕ ШАБЛОНЫ (если GigaChat вернёт blacklist, таймаут или битый JSON)
+# РЕЗЕРВНЫЕ ШАБЛОНЫ
 # ==============================================================================
 FALLBACK_PERSONAL = {
     "temka": {

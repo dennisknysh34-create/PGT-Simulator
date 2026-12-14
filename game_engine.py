@@ -58,6 +58,11 @@ def is_moscow_ready(player: Dict[str, Any]) -> bool:
     )
 
 
+def get_max_gm_slots(status: float) -> int:
+    rank_num, _, _ = get_rank_info(status)
+    return 3 if rank_num >= 6 else 2
+
+
 def get_effective_vibe(player: Dict[str, Any], items: List[Dict[str, Any]]) -> float:
     v = float(player["vibe"])
     if player["companion"] in config.COMPANIONS:
@@ -65,8 +70,15 @@ def get_effective_vibe(player: Dict[str, Any], items: List[Dict[str, Any]]) -> f
     if player["car"] in config.CARS:
         v += config.CARS[player["car"]]["vibe_bonus"]
     for it in items:
-        if it["active"] and it["effect_type"] == "vibe_temp":
+        if not it["active"]:
+            continue
+        et = it["effect_type"]
+        if et == "vibe_temp":
             v += 8.0
+        elif et == "perm_vibe_c":
+            v += 3.0
+        elif et == "perm_vibe_u":
+            v += 6.0
     return max(1.0, v)
 
 
@@ -153,7 +165,58 @@ async def pay_loan_manual(
 
 
 # ==============================================================================
-# ЛИЧНЫЙ ХОД (КД 6 ЧАСОВ) — БАЛАНС V3
+# ПРОВЕРКА ДРАМЫ / ИСТЕРИКИ ПРИ ЗАМЕНЕ ИЛИ РАССТАВАНИИ СО СПУТНИЦЕЙ
+# ==============================================================================
+async def maybe_trigger_breakup_drama(
+    db: Database,
+    llm: GigaChatService,
+    chat_id: int,
+    user_id: int,
+    old_comp_key: Optional[str],
+    new_comp_key: Optional[str],
+) -> Optional[str]:
+    if not old_comp_key or old_comp_key not in config.COMPANIONS:
+        return None
+    meta = config.COMPANIONS[old_comp_key]
+    if random.random() >= meta["drama_chance"]:
+        return None
+
+    p = await db.get_player(chat_id, user_id)
+    if not p:
+        return None
+
+    pen = meta["drama_penalty"]
+    m_loss = float(pen["mental"])
+    s_loss = float(pen["status"])
+    c_loss = float(pen["cash"])
+
+    shielded = False
+    if s_loss > 0 and await consume_status_shield(db, chat_id, user_id):
+        s_loss = 0.0
+        shielded = True
+
+    await db.update_player(
+        chat_id,
+        user_id,
+        mental=max(0.0, p["mental"] - m_loss),
+        status=max(0.0, p["status"] - s_loss),
+        cash=max(0.0, p["cash"] - c_loss),
+    )
+
+    story = await llm.generate_breakup_drama(p["full_name"], old_comp_key, new_comp_key)
+    parts = [f"-{int(m_loss)} Менталки"]
+    if shielded:
+        parts.append("🛡 щит спас Статус")
+    elif s_loss > 0:
+        parts.append(f"-{int(s_loss)} Статуса")
+    if c_loss > 0:
+        parts.append(f"-{int(c_loss)} ₽")
+
+    return f"🎭 <b>Скандал от бывшей ({meta['name']}):</b>\n<i>{story}</i>\n({', '.join(parts)})"
+
+
+# ==============================================================================
+# ЛИЧНЫЙ ХОД (КД 6 ЧАСОВ) — С ПОДТВЕРЖДЕНИЕМ ДРОПОВ И ПАССИВКАМИ ГМ
 # ==============================================================================
 async def execute_personal_turn(
     db: Database,
@@ -162,15 +225,19 @@ async def execute_personal_turn(
     user_id: int,
     action: str,
     vip_bar: bool = False,
-) -> Tuple[bool, str]:
+) -> Tuple[bool, str, List[Dict[str, Any]]]:
+    """
+    Выполняет личный ход.
+    Возвращает: (ok, текст_итога, список_созданных_pending_offers_для_кнопок).
+    """
     p = await db.get_player(chat_id, user_id)
     if not p:
-        return False, "Профиль не найден. Напиши /me."
+        return False, "Профиль не найден. Напиши /me.", []
 
     now = time.time()
     left = (p["last_personal_at"] + config.PERSONAL_TURN_CD) - now
     if left > 0:
-        return False, f"Передохни! Следующий личный ход через <b>{format_cd(left)}</b>."
+        return False, f"Передохни! Следующий личный ход через <b>{format_cd(left)}</b>.", []
 
     today = msk_day_str(now)
     turns_today = p["turns_today"] if p["last_turn_day"] == today else 0
@@ -187,21 +254,20 @@ async def execute_personal_turn(
     _, s_bonus, _ = mental_zone_info(p["mental"])
     vibe_cost = int(250 + 6 * p["vibe"])
     items = await db.get_player_items(chat_id, user_id)
-    max_items = 3 if rank_num >= 6 else 2
+    max_items = get_max_gm_slots(p["status"])
 
-    # Проверка цены до списания
     actual_action = action
     if action == "vibe" and p["cash"] < vibe_cost:
-        return False, f"На прокачку формы нужно <b>{vibe_cost} ₽</b>, а у тебя {int(p['cash'])} ₽."
+        return False, f"На прокачку формы нужно <b>{vibe_cost} ₽</b>, а у тебя {int(p['cash'])} ₽.", []
     if action == "bar":
         if vip_bar:
             if rank_num < 3:
-                return False, "VIP-поход в бар открывается с 3-го ранга («Ларпер на минималках»)."
+                return False, "VIP-поход в бар открывается с 3-го ранга («Ларпер на минималках»).", []
             if p["cash"] < 700:
-                return False, f"На VIP-бар нужно <b>700 ₽</b>, а у тебя {int(p['cash'])} ₽."
+                return False, f"На VIP-бар нужно <b>700 ₽</b>, а у тебя {int(p['cash'])} ₽.", []
         else:
             if p["cash"] < 250:
-                actual_action = "bench"  # Бесплатная лавочка-страховка от ямы!
+                actual_action = "bench"
 
     bar_help = 0.20 if (actual_action in ("bar", "bench") and p["mental"] < 35) else 0.0
     success_prob = max(0.20, min(0.95, 0.72 + s_bonus + bar_help))
@@ -209,25 +275,38 @@ async def execute_personal_turn(
 
     deltas: List[str] = []
     outcome_notes: List[str] = []
+    created_offers: List[Dict[str, Any]] = []
+
     status_delta = 0.0
     mental_delta = 0.0
     vibe_delta = 0.0
     cash_gain = 0.0
     cash_spend = 0.0
-    new_comp = p["companion"]
-    new_car = p["car"]
+
     allow_gm_drop = False
     chosen_effect: Optional[str] = None
+    item_kind_hint = "бытовой расходник"
+    pending_comp_key: Optional[str] = None
+    pending_car_key: Optional[str] = None
 
     if actual_action == "temka":
         if ok:
             cash_gain = random.uniform(500, 900) + 45 * rank_num
-            # Проверка расходника +25% к кэшу
+            # Постоянные пассивки на кэш с темок
+            perm_mult = 1.0
+            for it in items:
+                if it["active"] and it["effect_type"] == "perm_cash_c":
+                    perm_mult += 0.06
+                elif it["active"] and it["effect_type"] == "perm_cash_u":
+                    perm_mult += 0.12
+            if perm_mult > 1.0:
+                cash_gain *= perm_mult
+            # Одноразовый расходник +25% к кэшу
             for it in items:
                 if it["active"] and it["effect_type"] == "cash_once":
                     cash_gain *= 1.25
                     await db.delete_gm_item(it["id"])
-                    deltas.append("🎯 Сработал бафф +25% кэша")
+                    deltas.append("🎯 Сработал расходник +25% кэша")
                     break
             status_delta = random.uniform(26, 40) * catchup * turn_mult
             mental_delta = -4.0
@@ -263,24 +342,20 @@ async def execute_personal_turn(
             base_st = random.uniform(32, 48) if vip_bar else random.uniform(20, 32)
             status_delta = base_st * catchup * turn_mult
             outcome_notes.append("отлично отдохнул в баре")
-            # Шанс знакомства со спутницей
+
+            # Бросок на знакомство — теперь через подтверждение (pending_offer), без тихих списаний!
             r_c = random.random()
             rem_cash = p["cash"] - cash_spend
-            if vip_bar and rank_num >= 4 and new_comp not in ("altushka", "chist") and r_c < 0.14 and rem_cash >= 900:
-                cash_spend += 900
-                new_comp = "altushka"
-                deltas.append("🖤 Новая спутница: <b>Альтушка</b> (-900 ₽ вход)")
-                outcome_notes.append("познакомился с альтушкой")
-            elif new_comp in (None, "zachuh") and r_c < 0.25 and rem_cash >= 350:
-                cash_spend += 350
-                new_comp = "gryazn"
-                mental_delta += 12.0
-                deltas.append("💄 Новая спутница: <b>Грязнулька</b> (-350 ₽, +12 Менталки)")
-                outcome_notes.append("познакомился с яркой тусовщицей")
-            elif new_comp is None and r_c < 0.55:
-                new_comp = "zachuh"
-                deltas.append("👟 Новая спутница: <b>Районная зачуханка</b>")
-                outcome_notes.append("завёл неприхотливую знакомую с соседнего двора")
+            cur_comp = p["companion"]
+            if vip_bar and rank_num >= 4 and cur_comp not in ("altushka", "chist") and r_c < 0.14 and rem_cash >= 900:
+                pending_comp_key = "altushka"
+                outcome_notes.append("в баре завязался разговор с альтушкой")
+            elif cur_comp in (None, "zachuh") and r_c < 0.25 and rem_cash >= 350:
+                pending_comp_key = "gryazn"
+                outcome_notes.append("у стойки подсела яркая тусовщица")
+            elif cur_comp is None and r_c < 0.55:
+                pending_comp_key = "zachuh"
+                outcome_notes.append("перекинулся парой слов со знакомой из соседнего двора")
         else:
             mental_delta = 18.0
             status_delta = 8.0 * catchup * turn_mult
@@ -296,13 +371,19 @@ async def execute_personal_turn(
                 cash_gain = random.uniform(750, 1300)
                 outcome_notes.append("неожиданно поднял солидный кэш")
             mental_delta = 4.0
-            # Шанс на карманный предмет от ГМ (не чаще 1 в сутки и если есть слот)
-            if gm_items_today == 0 and len(items) < max_items and random.random() < 0.30:
+            # Шанс на предмет от ГМ (не чаще 1 в сутки; теперь работает даже при полных слотах!)
+            if gm_items_today == 0 and random.random() < 0.30:
                 allow_gm_drop = True
-                if random.random() < 0.65:
-                    chosen_effect = random.choice(["power_once", "mental_once", "cash_once"])
+                roll_r = random.random()
+                if roll_r < 0.45:
+                    chosen_effect = random.choice(config.GM_POOL_CONSUMABLE)
+                    item_kind_hint = "одноразовый бытовой расходник"
+                elif roll_r < 0.80:
+                    chosen_effect = random.choice(config.GM_POOL_COMMON)
+                    item_kind_hint = "обычную постоянную вещь-талисман (коммонка)"
                 else:
-                    chosen_effect = random.choice(["vibe_temp", "shield_once", "upkeep_half"])
+                    chosen_effect = random.choice(config.GM_POOL_UNCOMMON)
+                    item_kind_hint = "необычную крутую вещь с района (анкоммонка)"
         else:
             if random.random() < 0.5:
                 if await consume_status_shield(db, chat_id, user_id):
@@ -321,19 +402,14 @@ async def execute_personal_turn(
         cash_spend += 350.0
         mental_delta -= 8.0
 
-    # Случайная покупка обычной тачки при наличии кэша (если слот слабее)
-    car_note = None
+    # Проверка предложения машины (с учётом 50% трейд-ина старой тачки!)
     rem_after = p["cash"] - cash_spend + cash_gain
-    if new_car is None and rem_after >= 1400 and random.random() < 0.20:
-        cash_spend += 700.0
-        new_car = "vaz"
-        car_note = "🚗 Подвернулся <b>Убитый ВАЗ</b> (-700 ₽) — теперь ты на колёсах!"
-    elif new_car == "vaz" and rank_num >= 4 and rem_after >= 3500 and random.random() < 0.15:
-        cash_spend += 1800.0
-        new_car = "china"
-        car_note = "🚙 Пересел на <b>Кредитного китайца</b> (-1800 ₽)!"
+    cur_car = p["car"]
+    if cur_car in (None, "scooter") and rem_after >= 1400 and random.random() < 0.20:
+        pending_car_key = "vaz"
+    elif cur_car == "vaz" and rank_num >= 4 and rem_after >= 3000 and random.random() < 0.15:
+        pending_car_key = "china"
 
-    # Применяем траты и доходы
     new_cash = max(0.0, p["cash"] - cash_spend)
     new_status = max(0.0, p["status"] + status_delta)
     new_vibe = max(1.0, p["vibe"] + vibe_delta)
@@ -346,22 +422,17 @@ async def execute_personal_turn(
         cash=new_cash,
         vibe=new_vibe,
         mental=new_mental,
-        companion=new_comp,
-        companion_acquired_at=now if new_comp != p["companion"] else p["companion_acquired_at"],
-        car=new_car,
-        car_acquired_at=now if new_car != p["car"] else p["car_acquired_at"],
         last_personal_at=now,
         turns_today=turns_today + 1,
         last_turn_day=today,
         last_active_at=now,
     )
 
-    # Начисление дохода с авто-погашением микрозайма
     net_gain, repaid, loan_closed = 0.0, 0.0, False
     if cash_gain > 0:
         net_gain, repaid, loan_closed = await add_cash_with_loan(db, chat_id, user_id, cash_gain)
 
-    # Генерация истории (и опционального предмета) через GigaChat Max
+    # Генерация истории + находки ГМ через GigaChat Max
     effect_label = config.GM_ITEM_EFFECTS[chosen_effect]["label"] if chosen_effect else None
     gen = await llm.generate_personal_turn(
         player_name=p["full_name"],
@@ -371,25 +442,57 @@ async def execute_personal_turn(
         outcome_summary="; ".join(outcome_notes),
         allow_item_drop=allow_gm_drop,
         item_effect_label=effect_label,
+        item_kind_hint=item_kind_hint,
     )
 
     if gen["grant_item"] and chosen_effect:
         eff_meta = config.GM_ITEM_EFFECTS[chosen_effect]
-        await db.add_gm_item(
-            chat_id,
-            user_id,
-            gen["item_name"],
-            gen["item_desc"],
-            chosen_effect,
-            eff_meta["consumable"],
-            eff_meta["duration_h"],
-        )
         await db.update_player(
             chat_id, user_id, gm_items_today=gm_items_today + 1, gm_items_day=today
         )
-        deltas.append(
-            f"🎁 Находка: <b>{gen['item_name']}</b> ({eff_meta['label']})"
+        cur_items = await db.get_player_items(chat_id, user_id)
+        if len(cur_items) < max_items:
+            await db.add_gm_item(
+                chat_id,
+                user_id,
+                gen["item_name"],
+                gen["item_desc"],
+                chosen_effect,
+                eff_meta["consumable"],
+                eff_meta["duration_h"],
+                eff_meta["rarity"],
+            )
+            deltas.append(f"🎁 Находка: <b>{gen['item_name']}</b> ({eff_meta['label']})")
+        else:
+            # Слоты полны — создаём предложение на замену или слив на Авито
+            oid = await db.create_pending_offer(
+                chat_id,
+                user_id,
+                "gm_item",
+                {
+                    "name": gen["item_name"],
+                    "description": gen["item_desc"],
+                    "effect_type": chosen_effect,
+                    "rarity": eff_meta["rarity"],
+                    "consumable": eff_meta["consumable"],
+                    "duration_h": eff_meta["duration_h"],
+                    "avito": eff_meta["avito"],
+                    "label": eff_meta["label"],
+                },
+            )
+            created_offers.append({"id": oid, "type": "gm_item"})
+
+    if pending_comp_key:
+        oid = await db.create_pending_offer(
+            chat_id, user_id, "companion", {"comp_key": pending_comp_key}
         )
+        created_offers.append({"id": oid, "type": "companion"})
+
+    if pending_car_key:
+        oid = await db.create_pending_offer(
+            chat_id, user_id, "car", {"car_key": pending_car_key}
+        )
+        created_offers.append({"id": oid, "type": "car"})
 
     # Сборка итогового текста
     if status_delta:
@@ -411,8 +514,6 @@ async def execute_personal_turn(
         deltas.append("🎉 <b>Микрозайм полностью погашен!</b>")
     if clinic_hit:
         deltas.append("🏥 Побочка от Грязнульки: внеплановый визит в поликлинику (-350 ₽, -8 Менталки)")
-    if car_note:
-        deltas.append(car_note)
     if turn_mult < 1.0:
         deltas.append("⏳ 4-й ход за сутки: Статус урезан на 50%")
     if catchup > 1.0:
@@ -424,11 +525,144 @@ async def execute_personal_turn(
 
     header = f"<b>{p['full_name']}</b> — личный ход:"
     text = f"{header}\n\n<i>{gen['story']}</i>\n\n" + "\n".join(deltas)
-    return True, text
+    return True, text, created_offers
 
 
 # ==============================================================================
-# ПОЛУНОЧНЫЙ ТИК (00:00 МСК): СОН, ПАССИВ, СОДЕРЖАНИЕ, КОЛЛЕКТОРЫ
+# ОБРАБОТКА ПОДТВЕРЖДЕНИЙ ДРОПОВ (СПУТНИЦА / МАШИНА С ТРЕЙД-ИНОМ / ВЕЩЬ ГМ)
+# ==============================================================================
+async def resolve_pending_offer(
+    db: Database,
+    llm: GigaChatService,
+    offer_id: int,
+    user_id: int,
+    decision: str,
+    replace_item_id: Optional[int] = None,
+) -> Tuple[bool, str]:
+    offer = await db.get_pending_offer(offer_id)
+    if not offer or offer["status"] != "open":
+        return False, "Предложение уже неактуально."
+    if offer["user_id"] != user_id:
+        return False, "Это предложение не для тебя!"
+
+    chat_id = offer["chat_id"]
+    p = await db.get_player(chat_id, user_id)
+    if not p:
+        return False, "Профиль не найден."
+
+    payload = offer["payload"]
+    otype = offer["offer_type"]
+    now = time.time()
+
+    if decision == "decline":
+        await db.close_pending_offer(offer_id, "declined")
+        return True, f"<b>{p['full_name']}</b> отказался от предложения."
+
+    if otype == "companion":
+        comp_key = payload["comp_key"]
+        meta = config.COMPANIONS[comp_key]
+        cost = float(meta["cost"])
+        if p["cash"] < cost:
+            return False, f"Не хватает кэша: нужно {int(cost)} ₽, а у тебя {int(p['cash'])} ₽."
+
+        old_comp = p["companion"]
+        if old_comp == "chist":
+            await db.set_unique_owner(chat_id, "chist", None)
+
+        m_bonus = 12.0 if comp_key == "gryazn" else 0.0
+        await db.update_player(
+            chat_id,
+            user_id,
+            cash=p["cash"] - cost,
+            mental=min(100.0, p["mental"] + m_bonus),
+            companion=comp_key,
+            companion_warn=0,
+            companion_acquired_at=now,
+        )
+        await db.close_pending_offer(offer_id, "accepted")
+
+        msg = f"💘 <b>{p['full_name']}</b> теперь встречается с: <b>{meta['name']}</b>"
+        if cost > 0:
+            msg += f" (-{int(cost)} ₽)"
+        if m_bonus > 0:
+            msg += f", +{int(m_bonus)} Менталки"
+
+        drama = await maybe_trigger_breakup_drama(db, llm, chat_id, user_id, old_comp, comp_key)
+        if drama:
+            msg += f"\n\n{drama}"
+        return True, msg
+
+    if otype == "car":
+        car_key = payload["car_key"]
+        new_meta = config.CARS[car_key]
+        old_car = p["car"]
+        tradein = 0.0
+        if old_car in config.CARS and not config.CARS[old_car]["unique"]:
+            tradein = config.CARS[old_car]["cost"] * 0.5
+        final_cost = max(0.0, float(new_meta["cost"]) - tradein)
+
+        if p["cash"] < final_cost:
+            return False, f"Не хватает кэша: нужно {int(final_cost)} ₽, а у тебя {int(p['cash'])} ₽."
+
+        if old_car == "vesta":
+            await db.set_unique_owner(chat_id, "vesta", None)
+
+        await db.update_player(
+            chat_id,
+            user_id,
+            cash=p["cash"] - final_cost,
+            car=car_key,
+            car_warn=0,
+            car_acquired_at=now,
+        )
+        await db.close_pending_offer(offer_id, "accepted")
+
+        trade_note = (
+            f" (сдан {config.CARS[old_car]['name']} в трейд-ин за -{int(tradein)} ₽)"
+            if tradein > 0 else ""
+        )
+        story = await llm.generate_deal_story(
+            f"{p['full_name']} пересел на {new_meta['name']} за {int(final_cost)} ₽{trade_note}."
+        )
+        return (
+            True,
+            f"🚗 <b>{p['full_name']}</b> пересел на <b>{new_meta['name']}</b> (-{int(final_cost)} ₽){trade_note}\n<i>{story}</i>",
+        )
+
+    if otype == "gm_item":
+        if decision == "avito":
+            avito_val = float(payload["avito"])
+            net, repaid, _ = await add_cash_with_loan(db, chat_id, user_id, avito_val)
+            await db.close_pending_offer(offer_id, "avito")
+            extra = f" (в долг ушло {int(round(repaid))} ₽)" if repaid > 0 else ""
+            return True, f"📦 <b>{p['full_name']}</b> сразу слил «{payload['name']}» на Авито (+{int(round(net))} ₽{extra})."
+
+        if decision == "replace" and replace_item_id:
+            old_it = await db.get_gm_item_by_id(replace_item_id)
+            if not old_it or old_it["user_id"] != user_id or old_it["chat_id"] != chat_id:
+                return False, "Выбранный предмет уже отсутствует в кармане."
+            await db.delete_gm_item(replace_item_id)
+            await db.add_gm_item(
+                chat_id,
+                user_id,
+                payload["name"],
+                payload["description"],
+                payload["effect_type"],
+                bool(payload["consumable"]),
+                int(payload["duration_h"]),
+                payload["rarity"],
+            )
+            await db.close_pending_offer(offer_id, "replaced")
+            return (
+                True,
+                f"🎒 <b>{p['full_name']}</b> заменил «{old_it['name']}» на <b>{payload['name']}</b> ({payload['label']}).",
+            )
+
+    return False, "Неизвестное действие."
+
+
+# ==============================================================================
+# ПОЛУНОЧНЫЙ ТИК (00:00 МСК): СОН, ПАССИВЫ, СОДЕРЖАНИЕ, КОЛЛЕКТОРЫ
 # ==============================================================================
 async def run_midnight_tick(db: Database, chat_id: int) -> Optional[str]:
     today = msk_day_str()
@@ -456,36 +690,56 @@ async def run_midnight_tick(db: Database, chat_id: int) -> Optional[str]:
         loan_debt = float(p["loan_debt"])
         loan_days = int(p["loan_days"])
 
-        # 1. Естественный сон (защита от вечного тильта)
+        # 1. Естественный сон
         if mental < 60:
             mental = min(60.0, mental + 8.0)
 
-        # 2. Пассивы от трофеев
+        # 2. Постоянные пассивки от предметов ГМ
+        items = await db.get_player_items(chat_id, uid)
+        upkeep_flat_disc = 0.0
+        half_upkeep_id = None
+        for it in items:
+            if not it["active"]:
+                continue
+            et = it["effect_type"]
+            if et == "perm_status_c":
+                status += 6.0
+            elif et == "perm_status_u":
+                status += 12.0
+            elif et == "perm_mental_u":
+                mental = min(100.0, mental + 3.0)
+            elif et == "perm_upkeep_c":
+                upkeep_flat_disc += 50.0
+            elif et == "upkeep_half" and half_upkeep_id is None:
+                half_upkeep_id = it["id"]
+
+        # 3. Пассивы от спутницы и тачки
         c_meta = config.COMPANIONS.get(comp) if comp else None
         car_meta = config.CARS.get(car) if car else None
         if c_meta:
             status += c_meta["status_daily"]
             mental = min(100.0, mental + c_meta["mental_daily"])
             if comp == "altushka" and random.random() < 0.5:
-                swing = random.uniform(-8, 10)
-                mental = max(0.0, min(100.0, mental + swing))
+                mental = max(0.0, min(100.0, mental + random.uniform(-8, 10)))
         if car_meta:
             status += car_meta["status_daily"]
             if car == "vesta" and random.random() < 0.10:
                 cash = max(0.0, cash - 350.0)
                 news.append(f"🔧 <b>{p['full_name']}</b> загнал ★ Lada Vesta на внеплановое ТО (-350 ₽). «Можно, а зачем?»")
 
-        # 3. Содержание (налог на Топ-1 +20%, скидка от ГМ -50%)
+        # 4. Содержание (налог Топ-1 +20%, скидки от ГМ)
         mult = 1.20 if uid == leader_id else 1.0
-        items = await db.get_player_items(chat_id, uid)
-        for it in items:
-            if it["active"] and it["effect_type"] == "upkeep_half":
-                mult *= 0.5
-                await db.delete_gm_item(it["id"])
-                break
+        if half_upkeep_id is not None:
+            mult *= 0.5
+            await db.delete_gm_item(half_upkeep_id)
+
+        rem_flat_disc = upkeep_flat_disc
 
         if c_meta and c_meta["upkeep"] > 0:
-            cost = c_meta["upkeep"] * mult
+            raw_cost = c_meta["upkeep"] * mult
+            used_disc = min(raw_cost, rem_flat_disc)
+            rem_flat_disc -= used_disc
+            cost = raw_cost - used_disc
             if cash >= cost:
                 cash -= cost
                 comp_warn = False
@@ -501,7 +755,9 @@ async def run_midnight_tick(db: Database, chat_id: int) -> Optional[str]:
                     news.append(f"⚠️ <b>{p['full_name']}</b> не хватило на содержание <b>{c_meta['name']}</b> ({int(cost)} ₽). Последнее предупреждение!")
 
         if car_meta and car_meta["upkeep"] > 0:
-            cost = car_meta["upkeep"] * mult
+            raw_cost = car_meta["upkeep"] * mult
+            used_disc = min(raw_cost, rem_flat_disc)
+            cost = raw_cost - used_disc
             if cash >= cost:
                 cash -= cost
                 car_warn = False
@@ -516,7 +772,7 @@ async def run_midnight_tick(db: Database, chat_id: int) -> Optional[str]:
                     car_warn = True
                     news.append(f"⚠️ <b>{p['full_name']}</b> не оплатил обслуживание <b>{car_meta['name']}</b> ({int(cost)} ₽). Завтра эвакуатор!")
 
-        # 4. Микрозайм (пени +8%/день, на 4-й день — коллекторы)
+        # 5. Микрозайм (пени +8%/день, на 4-й день — коллекторы)
         if loan_debt > 0:
             loan_days += 1
             loan_debt *= config.LOAN_DAILY_INTEREST
@@ -544,7 +800,6 @@ async def run_midnight_tick(db: Database, chat_id: int) -> Optional[str]:
                     f"🚨 К <b>{p['full_name']}</b> пришли коллекторы! -{int(st_loss)} Статуса, -20 Менталки{seize_txt}."
                 )
 
-        # Очистка истёкшего клейма
         badge = p["badge"] if p["badge_until"] > time.time() else None
         await db.update_player(
             chat_id,

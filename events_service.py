@@ -19,7 +19,6 @@ from gigachat_service import GigaChatService
 async def launch_global_event(
     db: Database, llm: GigaChatService, chat_id: int
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-    """Пытается запустить глобальный ивент. Возвращает (ok, event_dict, error_or_info)."""
     state = await db.ensure_chat(chat_id)
     now = time.time()
 
@@ -34,7 +33,6 @@ async def launch_global_event(
     players = await db.get_chat_players(chat_id)
     names = [p["full_name"] for p in players[:7]]
 
-    # Выбор типа события (V3 вероятности)
     can_unique = (now - state["last_unique_event_at"]) >= config.UNIQUE_EVENT_COOLDOWN_SEC
     r = random.random()
     trophy_key: Optional[str] = None
@@ -106,7 +104,6 @@ def format_event_card(
         )
         lines.append("")
 
-    # Скрываем конкретный выбор в «Мутной схеме», в остальных показываем открыто
     if actions:
         lines.append(f"👥 Участвуют ({len(actions)}/{config.EVENT_MIN_PARTICIPANTS} мин.):")
         for a in actions:
@@ -143,10 +140,6 @@ async def register_event_action(
     action: str,
     target_user_id: Optional[int] = None,
 ) -> Tuple[bool, str, bool]:
-    """
-    Регистрирует участие игрока в глобальном ивенте.
-    Возвращает: (ok, feedback_text, should_resolve_now).
-    """
     ev = await db.get_event_by_id(event_id)
     if not ev or ev["status"] != "open":
         return False, "Событие уже закрыто.", False
@@ -160,7 +153,6 @@ async def register_event_action(
         return False, "Ты уже сделал ход в этом событии!", False
 
     used_loan = False
-    # Проверка денег и условий входа
     if ev["event_type"] == "pvp":
         if action == "contend":
             if p["cash"] < 300:
@@ -216,7 +208,6 @@ async def register_event_action(
     await db.upsert_event_action(event_id, user_id, action, target_user_id, used_loan)
     await db.update_player(chat_id, user_id, last_active_at=time.time())
 
-    # Досрочное закрытие, если отметились все активные жители чата
     all_actions = await db.get_event_actions(event_id)
     total_players = len(await db.get_chat_players(chat_id))
     target_close = min(max(config.EVENT_MIN_PARTICIPANTS, total_players), config.CHAT_ACTIVE_SIZE)
@@ -225,9 +216,6 @@ async def register_event_action(
     return True, msg, should_close
 
 
-# ==============================================================================
-# РАСЧЁТ ИТОГОВ ГЛОБАЛЬНОГО ИВЕНТА (БАЛАНС V3)
-# ==============================================================================
 async def resolve_global_event(
     db: Database, llm: GigaChatService, event_id: int
 ) -> Optional[Tuple[int, str]]:
@@ -239,7 +227,6 @@ async def resolve_global_event(
     actions = await db.get_event_actions(event_id)
     now = time.time()
 
-    # Срыв ивента (< 3 участников): возвращаем ставки, КД 30 минут
     if len(actions) < config.EVENT_MIN_PARTICIPANTS:
         for a in actions:
             p = await db.get_player(chat_id, a["user_id"])
@@ -283,9 +270,6 @@ async def resolve_global_event(
     report_lines: List[str] = []
     dry_notes: List[str] = []
 
-    # ------------------------------------------------------------------
-    # 1. PVP: ДЕЛЁЖКА ТОЧКИ
-    # ------------------------------------------------------------------
     if ev["event_type"] == "pvp":
         contenders = [a["user_id"] for a in actions if a["action"] == "contend"]
         supporters: Dict[int, List[int]] = {}
@@ -323,7 +307,6 @@ async def resolve_global_event(
             winner = pmap[winner_id]
             winner_pos = (sorted_ids.index(winner_id) + 1) if winner_id in sorted_ids else 1
 
-            # Саботажники получают +20 Статуса, если цель реально проиграла
             for tgt_id, sabs in sabotages.items():
                 if tgt_id != winner_id:
                     for sid in sabs:
@@ -380,9 +363,6 @@ async def resolve_global_event(
             report_lines.append("🤷 Никто не решился претендовать на точку — разошлись миром.")
             dry_notes.append("Все постеснялись зайти в борьбу.")
 
-    # ------------------------------------------------------------------
-    # 2. SCHEME: МУТНАЯ СХЕМА (ДИЛЕММА ЗАКЛЮЧЁННОГО)
-    # ------------------------------------------------------------------
     elif ev["event_type"] == "scheme":
         honest = [a["user_id"] for a in actions if a["action"] == "honest"]
         rats = [a["user_id"] for a in actions if a["action"] == "rat"]
@@ -444,9 +424,6 @@ async def resolve_global_event(
                 report_lines.append(f"🤝 <b>{p['full_name']}</b> успел вернуть половину вклада (+250 ₽)")
             dry_notes.append("Желающих унести кассу оказалось слишком много — схема сгорела.")
 
-    # ------------------------------------------------------------------
-    # 3. RAID: ОБЩИЙ ДВИЖ (КООП + MVP)
-    # ------------------------------------------------------------------
     elif ev["event_type"] == "raid":
         avg_v_terms = []
         for pl in players:
@@ -500,9 +477,6 @@ async def resolve_global_event(
             report_lines.append(f"💀 Не хватило сил ({total_pw:.1f} / {threshold:.1f}). Все активные жители потеряли -30 Статуса и -250 ₽.")
             dry_notes.append("Район не смог отбиться, все активные жители попали на штраф.")
 
-    # ------------------------------------------------------------------
-    # 4. UNIQUE: БОРЬБА ЗА ★ УНИКАЛЬНЫЙ ТРОФЕЙ
-    # ------------------------------------------------------------------
     elif ev["event_type"] == "unique":
         t_key = ev["trophy_key"]
         t_meta = config.COMPANIONS["chist"] if t_key == "chist" else config.CARS["vesta"]
@@ -545,10 +519,20 @@ async def resolve_global_event(
                     else:
                         await db.update_player(chat_id, owner_id, car=None, car_warn=0)
                     report_lines.append(f"💔 <b>{old_p['full_name']}</b> потерял <b>{t_meta['name']}</b>!")
+
                 if t_key == "chist":
                     await db.update_player(chat_id, winner_id, companion="chist", companion_warn=0, companion_acquired_at=now)
                 else:
+                    # Авто-трейд-ин 50% за прошлую не-уникальную машину победителя
+                    old_car = winner["car"]
+                    if old_car in config.CARS and not config.CARS[old_car]["unique"] and config.CARS[old_car]["cost"] > 0:
+                        cashback = config.CARS[old_car]["cost"] * 0.5
+                        net_cb, _, _ = await add_cash_with_loan(db, chat_id, winner_id, cashback)
+                        report_lines.append(
+                            f"♻️ Трейд-ин за прошлую машину ({config.CARS[old_car]['name']}): +{int(round(net_cb))} ₽"
+                        )
                     await db.update_player(chat_id, winner_id, car="vesta", car_warn=0, car_acquired_at=now)
+
                 await db.set_unique_owner(chat_id, t_key, winner_id)
                 report_lines.insert(0, f"🏆 <b>{winner['full_name']}</b> забрал <b>{t_meta['name']}</b> (мощь {win_pw:.1f})!")
                 dry_notes.append(f"{winner['full_name']} выиграл борьбу за уникальный трофей {t_meta['name']}!")

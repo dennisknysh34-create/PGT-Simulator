@@ -76,14 +76,15 @@ class GigaChatService:
             resp.raise_for_status()
             payload = resp.json()
             self._token = payload["access_token"]
-            # expires_at приходит в миллисекундах
             self._expires_at = float(payload.get("expires_at", (now + 1500) * 1000)) / 1000.0
             return self._token
         except Exception as exc:
             logger.warning("GigaChat OAuth error: %s", exc)
             return None
 
-    async def _ask_json(self, system_prompt: str, user_prompt: str, max_tokens: int = 450) -> Optional[Dict[str, Any]]:
+    async def _ask_json(
+        self, system_prompt: str, user_prompt: str, max_tokens: int = 450
+    ) -> Optional[Dict[str, Any]]:
         token = await self._get_token()
         if not token:
             return None
@@ -120,7 +121,7 @@ class GigaChatService:
             return None
 
     # ------------------------------------------------------------------
-    # 1. ГЕНЕРАЦИЯ ЛИЧНОГО ХОДА + ОПЦИОНАЛЬНОГО ПРЕДМЕТА ГМ
+    # 1. ГЕНЕРАЦИЯ ЛИЧНОГО ХОДА + ОПЦИОНАЛЬНОГО ПРЕДМЕТА ГМ (РАСХОДНИК / ПАССИВ)
     # ------------------------------------------------------------------
     async def generate_personal_turn(
         self,
@@ -131,6 +132,7 @@ class GigaChatService:
         outcome_summary: str,
         allow_item_drop: bool,
         item_effect_label: Optional[str] = None,
+        item_kind_hint: str = "бытовой расходник",
     ) -> Dict[str, Any]:
         action_names = {
             "temka": "намутил подработку/темку ради кэша",
@@ -147,8 +149,8 @@ class GigaChatService:
             + " Верни СТРОГО валидный JSON без лишнего текста."
         )
         item_instruction = (
-            f"Также ты можешь (если ситуация располагает) выдать игроку забавный бытовой предмет/расходник "
-            f"с эффектом «{item_effect_label}». Если хочешь выдать — поставь grant_item: true и заполни item_name (до 28 символов) и item_desc (до 70 символов)."
+            f"Также придумай игроку забавную бытовую находку ({item_kind_hint}) "
+            f"с эффектом «{item_effect_label}». Поставь grant_item: true и заполни item_name (до 28 символов) и item_desc (до 70 символов)."
             if allow_item_drop and item_effect_label
             else "Поставь grant_item: false, item_name: null, item_desc: null."
         )
@@ -160,9 +162,17 @@ class GigaChatService:
             'Формат JSON: {"story": "...", "grant_item": false, "item_name": null, "item_desc": null}'
         )
 
-        res = await self._ask_json(system_prompt, user_prompt, max_tokens=320)
+        res = await self._ask_json(system_prompt, user_prompt, max_tokens=340)
         fallback_text = config.FALLBACK_PERSONAL.get(action_key, config.FALLBACK_PERSONAL["dvizh"])[success]
         if not res or not isinstance(res.get("story"), str) or not res["story"].strip():
+            # Даже если LLM упала, но код разрешил предмет — выдадим фолбэк-находку
+            if allow_item_drop and item_effect_label:
+                return {
+                    "story": fallback_text,
+                    "grant_item": True,
+                    "item_name": "Счастливый брелок ПГТ",
+                    "item_desc": "Непонятно откуда взялся, но на районе реально выручает.",
+                }
             return {"story": fallback_text, "grant_item": False, "item_name": None, "item_desc": None}
 
         grant = bool(res.get("grant_item")) and allow_item_drop and bool(res.get("item_name"))
@@ -262,3 +272,83 @@ class GigaChatService:
         if res and isinstance(res.get("finale"), str) and res["finale"].strip():
             return res["finale"].strip()[:450]
         return "Разборка на районе подошла к концу — эмоции улеглись, а расклад сил в ПГТ заметно поменялся."
+
+    # ------------------------------------------------------------------
+    # 4. ГЕНЕРАЦИЯ ИТОГА ЛИЧНОГО ВЫЗОВА 1 НА 1
+    # ------------------------------------------------------------------
+    async def generate_duel_story(
+        self,
+        duel_type: str,
+        challenger_name: str,
+        defender_name: str,
+        winner_name: str,
+        details: str,
+    ) -> str:
+        type_desc = {
+            "mog": "спор на понты и авторитет (кто кого могнул)",
+            "gaslight": "словесная перепалка и моральная давка в чате/баре",
+            "race": "вечерний заезд на машинах за гаражами на деньги",
+            "steal_comp": "попытка отбить девушку у знакомого в локальном баре",
+        }
+        system_prompt = (
+            "Ты ведущий ироничной игры про друзей в российском ПГТ. "
+            "Опиши короткую смешную сценку личного противостояния 1 на 1 в 2-3 предложения. "
+            "НЕ пиши сухие цифры наград — их добавит код. Без криминала, насилия и пошлости. "
+            + config.MEME_GLOSSARY
+            + ' Верни СТРОГО JSON: {"story": "..."}'
+        )
+        user_prompt = (
+            f"Формат: {type_desc.get(duel_type, duel_type)}.\n"
+            f"Инициатор: {challenger_name}. Защищающийся: {defender_name}.\n"
+            f"Победитель: {winner_name}. Контекст: {details}"
+        )
+        res = await self._ask_json(system_prompt, user_prompt, max_tokens=260)
+        if res and isinstance(res.get("story"), str) and res["story"].strip():
+            return res["story"].strip()[:450]
+        return config.FALLBACK_DUELS.get(duel_type, config.FALLBACK_DUELS["mog"])
+
+    # ------------------------------------------------------------------
+    # 5. ГЕНЕРАЦИЯ ИСТЕРИКИ / ДРАМЫ ПРИ РАССТАВАНИИ ИЛИ ЗАМЕНЕ СПУТНИЦЫ
+    # ------------------------------------------------------------------
+    async def generate_breakup_drama(
+        self,
+        player_name: str,
+        old_comp_key: str,
+        new_comp_key: Optional[str],
+    ) -> str:
+        old_meta = config.COMPANIONS.get(old_comp_key, {})
+        old_desc = old_meta.get("llm_desc", "знакомая с района")
+        if new_comp_key and new_comp_key in config.COMPANIONS:
+            reason = f"игрок променял её на другую ({config.COMPANIONS[new_comp_key]['llm_desc']})"
+        else:
+            reason = "игрок решил сам с ней расстаться"
+
+        system_prompt = (
+            "Ты ведущий ироничной текстовой игры про жизнь в российском ПГТ. "
+            "Опиши смешную бытовую драму/истерику при расставании в 2 предложения. "
+            "Без насилия, угроз и пошлости — чистая ирония, сторис, сплетни и битая посуда. "
+            + config.MEME_GLOSSARY
+            + ' Верни СТРОГО JSON: {"story": "..."}'
+        )
+        user_prompt = f"Игрок: {player_name}. Бывшая спутница: {old_desc}. Повод: {reason}."
+        res = await self._ask_json(system_prompt, user_prompt, max_tokens=240)
+        if res and isinstance(res.get("story"), str) and res["story"].strip():
+            return res["story"].strip()[:420]
+        return config.FALLBACK_DRAMA.get(old_comp_key, config.FALLBACK_DRAMA["zachuh"])
+
+    # ------------------------------------------------------------------
+    # 6. ГЕНЕРАЦИЯ КОММЕНТАРИЯ К СДЕЛКЕ / ТРЕЙД-ИНУ / ЗАМЕНЕ МАШИНЫ
+    # ------------------------------------------------------------------
+    async def generate_deal_story(self, deal_summary: str) -> str:
+        system_prompt = (
+            "Ты ведущий ироничной игры про жизнь друзей в ПГТ. "
+            "Напиши живой смешной комментарий на 1-2 предложения о сделке, продаже машины/вещи или трейд-ине. "
+            "Без криминала и грубости. "
+            + config.MEME_GLOSSARY
+            + ' Верни СТРОГО JSON: {"story": "..."}'
+        )
+        user_prompt = f"Суть события: {deal_summary}"
+        res = await self._ask_json(system_prompt, user_prompt, max_tokens=200)
+        if res and isinstance(res.get("story"), str) and res["story"].strip():
+            return res["story"].strip()[:320]
+        return config.FALLBACK_DEAL

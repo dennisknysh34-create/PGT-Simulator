@@ -817,5 +817,5 @@ async def run_midnight_tick(db: Database, chat_id: int) -> Optional[str]:
         )
 
     if not news:
-        return "🌙 <b>Новый день в ПГТ!</b> Все жители выспались, оплатили счета и получили пассивный Статус."
+        return None
     return "🌙 <b>Сводка ПГТ за полночь:</b>\n\n" + "\n".join(news)

@@ -10,6 +10,12 @@ class Database:
         self.db_path = db_path
         self.conn: Optional[aiosqlite.Connection] = None
 
+    async def _ensure_column(self, table: str, column: str, col_def: str) -> None:
+        cur = await self.conn.execute(f"PRAGMA table_info({table})")
+        existing = {row["name"] for row in await cur.fetchall()}
+        if column not in existing:
+            await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
     async def init(self) -> None:
         self.conn = await aiosqlite.connect(self.db_path)
         self.conn.row_factory = aiosqlite.Row
@@ -50,6 +56,10 @@ class Database:
                 badge_until REAL NOT NULL DEFAULT 0,
                 last_active_at REAL NOT NULL DEFAULT 0,
 
+                duel_shield_until REAL NOT NULL DEFAULT 0,
+                duel_retry_until REAL NOT NULL DEFAULT 0,
+                last_trade_at REAL NOT NULL DEFAULT 0,
+
                 PRIMARY KEY (chat_id, user_id)
             );
 
@@ -60,6 +70,7 @@ class Database:
                 name TEXT NOT NULL,
                 description TEXT NOT NULL,
                 effect_type TEXT NOT NULL,
+                rarity TEXT NOT NULL DEFAULT 'consumable',
                 consumable INTEGER NOT NULL DEFAULT 1,
                 active INTEGER NOT NULL DEFAULT 0,
                 expires_at REAL NOT NULL DEFAULT 0,
@@ -106,8 +117,54 @@ class Database:
                 PRIMARY KEY (event_id, user_id),
                 FOREIGN KEY (event_id) REFERENCES global_events(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS pending_offers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                offer_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                message_id INTEGER DEFAULT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS duels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                challenger_id INTEGER NOT NULL,
+                defender_id INTEGER NOT NULL,
+                duel_type TEXT NOT NULL,
+                bet REAL NOT NULL DEFAULT 0,
+                extra_json TEXT NOT NULL DEFAULT '{}',
+                message_id INTEGER DEFAULT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS trade_offers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                seller_id INTEGER NOT NULL,
+                buyer_id INTEGER NOT NULL,
+                asset_type TEXT NOT NULL,
+                asset_ref TEXT NOT NULL,
+                price REAL NOT NULL,
+                message_id INTEGER DEFAULT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
             """
         )
+
+        # Автоматическая миграция существующей базы V1 -> V2 без потери данных
+        await self._ensure_column("players", "duel_shield_until", "REAL NOT NULL DEFAULT 0")
+        await self._ensure_column("players", "duel_retry_until", "REAL NOT NULL DEFAULT 0")
+        await self._ensure_column("players", "last_trade_at", "REAL NOT NULL DEFAULT 0")
+        await self._ensure_column("gm_items", "rarity", "TEXT NOT NULL DEFAULT 'consumable'")
         await self.conn.commit()
 
     async def close(self) -> None:
@@ -171,9 +228,17 @@ class Database:
         return dict(row)
 
     async def set_unique_owner(
-        self, chat_id: int, trophy_key: str, owner_user_id: Optional[int]
+        self,
+        chat_id: int,
+        trophy_key: str,
+        owner_user_id: Optional[int],
+        preserve_acquired_at: bool = False,
     ) -> None:
-        now = time.time() if owner_user_id is not None else 0.0
+        if preserve_acquired_at and owner_user_id is not None:
+            old = await self.get_unique_owner(chat_id, trophy_key)
+            acq = float(old.get("acquired_at") or 0.0)
+        else:
+            acq = time.time() if owner_user_id is not None else 0.0
         await self.conn.execute(
             """
             INSERT INTO unique_trophies (chat_id, trophy_key, owner_user_id, acquired_at)
@@ -181,7 +246,7 @@ class Database:
             ON CONFLICT(chat_id, trophy_key)
             DO UPDATE SET owner_user_id = excluded.owner_user_id, acquired_at = excluded.acquired_at
             """,
-            (chat_id, trophy_key, owner_user_id, now),
+            (chat_id, trophy_key, owner_user_id, acq),
         )
         await self.conn.commit()
 
@@ -272,6 +337,11 @@ class Database:
         )
         return [dict(r) for r in await cur.fetchall()]
 
+    async def get_gm_item_by_id(self, item_id: int) -> Optional[Dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM gm_items WHERE id = ?", (item_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
     async def add_gm_item(
         self,
         chat_id: int,
@@ -281,6 +351,7 @@ class Database:
         effect_type: str,
         consumable: bool,
         duration_h: int,
+        rarity: str = "consumable",
     ) -> int:
         now = time.time()
         active = 0 if consumable else 1
@@ -288,14 +359,20 @@ class Database:
         cur = await self.conn.execute(
             """
             INSERT INTO gm_items (
-                chat_id, user_id, name, description, effect_type,
+                chat_id, user_id, name, description, effect_type, rarity,
                 consumable, active, expires_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (chat_id, user_id, name, description, effect_type, int(consumable), active, expires_at, now),
+            (chat_id, user_id, name, description, effect_type, rarity, int(consumable), active, expires_at, now),
         )
         await self.conn.commit()
         return cur.lastrowid
+
+    async def transfer_gm_item(self, item_id: int, new_user_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE gm_items SET user_id = ? WHERE id = ?", (new_user_id, item_id)
+        )
+        await self.conn.commit()
 
     async def activate_gm_item(self, item_id: int) -> None:
         await self.conn.execute("UPDATE gm_items SET active = 1 WHERE id = ?", (item_id,))
@@ -407,5 +484,168 @@ class Database:
         cur = await self.conn.execute(
             "SELECT * FROM event_actions WHERE event_id = ? ORDER BY created_at ASC",
             (event_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # PENDING OFFERS (дроп спутницы, машины, предмета при полных слотах)
+    # ------------------------------------------------------------------
+    async def create_pending_offer(
+        self, chat_id: int, user_id: int, offer_type: str, payload: Dict[str, Any]
+    ) -> int:
+        now = time.time()
+        cur = await self.conn.execute(
+            """
+            INSERT INTO pending_offers (chat_id, user_id, offer_type, payload_json, status, created_at, expires_at)
+            VALUES (?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (chat_id, user_id, offer_type, json.dumps(payload, ensure_ascii=False), now, now + config.OFFER_TIMEOUT_SEC),
+        )
+        await self.conn.commit()
+        return cur.lastrowid
+
+    async def get_pending_offer(self, offer_id: int) -> Optional[Dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM pending_offers WHERE id = ?", (offer_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["payload"] = json.loads(d["payload_json"])
+        return d
+
+    async def set_pending_offer_message(self, offer_id: int, message_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE pending_offers SET message_id = ? WHERE id = ?", (message_id, offer_id)
+        )
+        await self.conn.commit()
+
+    async def close_pending_offer(self, offer_id: int, status: str = "closed") -> None:
+        await self.conn.execute(
+            "UPDATE pending_offers SET status = ? WHERE id = ?", (status, offer_id)
+        )
+        await self.conn.commit()
+
+    async def get_expired_offers(self) -> List[Dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM pending_offers WHERE status = 'open' AND expires_at <= ?",
+            (time.time(),),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # DUELS (ЛИЧНЫЕ ВЫЗОВЫ 1 НА 1)
+    # ------------------------------------------------------------------
+    async def create_duel(
+        self,
+        chat_id: int,
+        challenger_id: int,
+        defender_id: int,
+        duel_type: str,
+        bet: float,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        now = time.time()
+        cur = await self.conn.execute(
+            """
+            INSERT INTO duels (
+                chat_id, challenger_id, defender_id, duel_type, bet,
+                extra_json, status, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (
+                chat_id, challenger_id, defender_id, duel_type, bet,
+                json.dumps(extra or {}, ensure_ascii=False), now, now + config.DUEL_TIMEOUT_SEC,
+            ),
+        )
+        await self.conn.commit()
+        return cur.lastrowid
+
+    async def get_duel(self, duel_id: int) -> Optional[Dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM duels WHERE id = ?", (duel_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["extra"] = json.loads(d["extra_json"])
+        return d
+
+    async def get_open_duel_for_user(self, chat_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM duels
+            WHERE chat_id = ? AND status = 'open' AND (challenger_id = ? OR defender_id = ?)
+            LIMIT 1
+            """,
+            (chat_id, user_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def set_duel_message(self, duel_id: int, message_id: int) -> None:
+        await self.conn.execute("UPDATE duels SET message_id = ? WHERE id = ?", (message_id, duel_id))
+        await self.conn.commit()
+
+    async def close_duel(self, duel_id: int, status: str = "closed") -> None:
+        await self.conn.execute("UPDATE duels SET status = ? WHERE id = ?", (status, duel_id))
+        await self.conn.commit()
+
+    async def get_expired_duels(self) -> List[Dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM duels WHERE status = 'open' AND expires_at <= ?",
+            (time.time(),),
+        )
+        out = []
+        for row in await cur.fetchall():
+            d = dict(row)
+            d["extra"] = json.loads(d["extra_json"])
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------------
+    # TRADE OFFERS (P2P-РЫНОК)
+    # ------------------------------------------------------------------
+    async def create_trade_offer(
+        self,
+        chat_id: int,
+        seller_id: int,
+        buyer_id: int,
+        asset_type: str,
+        asset_ref: str,
+        price: float,
+    ) -> int:
+        now = time.time()
+        cur = await self.conn.execute(
+            """
+            INSERT INTO trade_offers (
+                chat_id, seller_id, buyer_id, asset_type, asset_ref, price,
+                status, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (chat_id, seller_id, buyer_id, asset_type, asset_ref, price, now, now + config.OFFER_TIMEOUT_SEC),
+        )
+        await self.conn.commit()
+        return cur.lastrowid
+
+    async def get_trade_offer(self, trade_id: int) -> Optional[Dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM trade_offers WHERE id = ?", (trade_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def set_trade_message(self, trade_id: int, message_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE trade_offers SET message_id = ? WHERE id = ?", (message_id, trade_id)
+        )
+        await self.conn.commit()
+
+    async def close_trade_offer(self, trade_id: int, status: str = "closed") -> None:
+        await self.conn.execute(
+            "UPDATE trade_offers SET status = ? WHERE id = ?", (status, trade_id)
+        )
+        await self.conn.commit()
+
+    async def get_expired_trades(self) -> List[Dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM trade_offers WHERE status = 'open' AND expires_at <= ?",
+            (time.time(),),
         )
         return [dict(r) for r in await cur.fetchall()]
